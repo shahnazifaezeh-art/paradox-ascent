@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Paradox Ascent — WebGL Prototype</title>
+  <style>
+    html, body { margin:0; padding:0; overflow:hidden; background:#000; height:100%; }
+    #hud {
+      position:fixed; left:12px; top:10px; z-index:10;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      color:#eaeaea; font-size:13px; line-height:1.35;
+      background: rgba(0,0,0,0.35); padding:10px 12px; border-radius:12px;
+      backdrop-filter: blur(6px);
+      max-width: 78vw;
+    }
+    #hud b { color:#fff; }
+    #btns {
+      position:fixed; right:12px; bottom:12px; z-index:10;
+      display:flex; flex-direction:column; gap:10px;
+    }
+    .btn {
+      width:118px; padding:12px 12px; border-radius:14px;
+      border:1px solid rgba(255,255,255,0.25);
+      background: rgba(255,255,255,0.08);
+      color:#fff; font-size:14px; font-weight:600;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+    .btn:active { transform: scale(0.98); background: rgba(255,255,255,0.14); }
+    #stick {
+      position:fixed; left:12px; bottom:12px; z-index:10;
+      width:150px; height:150px; border-radius:18px;
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.18);
+      backdrop-filter: blur(6px);
+      touch-action: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #nub {
+      position:absolute; left:50%; top:50%;
+      width:56px; height:56px; margin-left:-28px; margin-top:-28px;
+      border-radius:16px;
+      background: rgba(255,255,255,0.16);
+      border: 1px solid rgba(255,255,255,0.20);
+    }
+    #overlay {
+      position:fixed; inset:0; z-index:20; display:none;
+      align-items:center; justify-content:center; text-align:center;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      color:#fff; background: rgba(0,0,0,0.85);
+      padding:24px;
+    }
+    #overlay .card {
+      max-width: 520px;
+      border:1px solid rgba(255,255,255,0.2);
+      border-radius:18px;
+      padding:18px 16px;
+      background: rgba(255,255,255,0.06);
+    }
+    #overlay .card h2 { margin:0 0 10px; font-size:18px; }
+    #overlay .card p { margin:0 0 14px; opacity:0.9; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div><b>PARADOX ASCENT</b> — WebGL prototype</div>
+    <div>Move: left joystick • Jump: button • Gravity flips every <span id="flipEvery">30</span>s</div>
+    <div>Gravity: <b><span id="gDir">DOWN</span></b> • Height: <b><span id="hVal">0.0</span></b></div>
+    <div>Status: <b><span id="status">ALIVE</span></b></div>
+  </div>
+
+  <div id="stick"><div id="nub"></div></div>
+
+  <div id="btns">
+    <button class="btn" id="jumpBtn">JUMP</button>
+    <button class="btn" id="resetBtn">RESET</button>
+    <button class="btn" id="flipBtn">FLIP NOW</button>
+  </div>
+
+  <div id="overlay">
+    <div class="card">
+      <h2>ASSIMILATED</h2>
+      <p>You fell into the void and became architecture.</p>
+      <button class="btn" id="respawnBtn" style="width:auto; align-self:center;">RESPAWN</button>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+    // ---------- Renderer / Scene ----------
+    const renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance' });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setClearColor(0x000000, 1);
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x000000, 0.03);
+
+    // ---------- Camera ----------
+    const camera = new THREE.PerspectiveCamera(65, innerWidth/innerHeight, 0.1, 300);
+    camera.position.set(0, 7, 14);
+
+    // ---------- Lights ----------
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x111111, 0.9);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.9);
+    dir.position.set(8, 12, 6);
+    scene.add(dir);
+
+    // ---------- Helpers ----------
+    const clock = new THREE.Clock();
+
+    function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+
+    // ---------- Arena: "Impossible" stairs ----------
+    // We fake Escher vibes using looping segments + a portal-ish teleporter.
+    const platforms = [];
+    const platformMat = new THREE.MeshStandardMaterial({
+      color: 0x0b0b0b,
+      roughness: 0.2,
+      metalness: 0.6,
+      emissive: 0x000000
+    });
+
+    function addPlatform(x,y,z, sx,sy,sz, emissive=0x000000){
+      const geo = new THREE.BoxGeometry(sx,sy,sz);
+      const mat = platformMat.clone();
+      mat.emissive = new THREE.Color(emissive);
+      mat.emissiveIntensity = emissive === 0x000000 ? 0 : 0.6;
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x,y,z);
+      m.receiveShadow = true;
+      scene.add(m);
+      platforms.push(m);
+      return m;
+    }
+
+    // Base
+    addPlatform(0,0,0, 14,1,14, 0x080808);
+
+    // Stair spine
+    for(let i=0;i<10;i++){
+      addPlatform(-4 + i*1.2, 1 + i*0.75, -2 + i*0.55, 4.2, 0.6, 2.6, (i%3===0)?0x221100:0x000000);
+    }
+
+    // Side branch
+    for(let i=0;i<7;i++){
+      addPlatform(3.8, 3.5 + i*0.75, -0.5 + i*1.05, 3.6,0.6,2.6, (i%2===0)?0x001122:0x000000);
+    }
+
+    // A "throne sensor" platform (just a goal marker)
+    const throne = addPlatform(7.5, 9.3, 6.5, 3.4, 0.6, 3.4, 0x443300);
+    // A "void edge" narrow beams
+    for(let i=0;i<6;i++){
+      addPlatform(-8, 2+i*1.0, 4+i*1.2, 6.5, 0.4, 1.2, 0x110022);
+    }
+
+    // ---------- Teleporter pair (fake impossible loop) ----------
+    const teleGeo = new THREE.TorusGeometry(1.2, 0.18, 12, 42);
+    const teleMatA = new THREE.MeshStandardMaterial({ color:0xffffff, emissive:0x0033ff, emissiveIntensity:0.85, metalness:0.2, roughness:0.3 });
+    const teleMatB = new THREE.MeshStandardMaterial({ color:0xffffff, emissive:0xff00aa, emissiveIntensity:0.85, metalness:0.2, roughness:0.3 });
+    const portalA = new THREE.Mesh(teleGeo, teleMatA);
+    portalA.position.set(-2.6, 5.8, 2.6);
+    portalA.rotation.x = Math.PI/2;
+    scene.add(portalA);
+
+    const portalB = new THREE.Mesh(teleGeo, teleMatB);
+    portalB.position.set(7.5, 10.2, 6.5);
+    portalB.rotation.x = Math.PI/2;
+    scene.add(portalB);
+
+    const portalRadius = 1.6;
+    let portalCooldown = 0;
+
+    // ---------- Player ----------
+    const player = {
+      alive: true,
+      mesh: null,
+      vel: new THREE.Vector3(),
+      onGround: false,
+      radius: 0.45
+    };
+
+    const playerGeo = new THREE.CapsuleGeometry(0.45, 1.0, 8, 16);
+    const playerMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness:0.2, metalness:0.4,
+      emissive: 0x111111, emissiveIntensity: 0.35
+    });
+    player.mesh = new THREE.Mesh(playerGeo, playerMat);
+    player.mesh.position.set(0, 2.0, 0);
+    scene.add(player.mesh);
+
+    // ---------- Particle "Assimilation" ----------
+    let shards = null;
+    function spawnAssimilationShards(pos){
+      const count = 800;
+      const geo = new THREE.BufferGeometry();
+      const positions = new Float32Array(count*3);
+      const velocities = new Float32Array(count*3);
+      for(let i=0;i<count;i++){
+        positions[i*3+0] = pos.x + (Math.random()-0.5)*0.8;
+        positions[i*3+1] = pos.y + (Math.random()-0.5)*1.4;
+        positions[i*3+2] = pos.z + (Math.random()-0.5)*0.8;
+
+        velocities[i*3+0] = (Math.random()-0.5)*3.0;
+        velocities[i*3+1] = (Math.random())*4.0;
+        velocities[i*3+2] = (Math.random()-0.5)*3.0;
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(positions,3));
+      geo.setAttribute('velocity', new THREE.BufferAttribute(velocities,3));
+      const mat = new THREE.PointsMaterial({ size:0.06, transparent:true, opacity:0.9 });
+      shards = new THREE.Points(geo, mat);
+      shards.userData.life = 0;
+      scene.add(shards);
+    }
+
+    function updateShards(dt){
+      if(!shards) return;
+      shards.userData.life += dt;
+      const life = shards.userData.life;
+      const geo = shards.geometry;
+      const pos = geo.getAttribute('position');
+      const vel = geo.getAttribute('velocity');
+
+      for(let i=0;i<pos.count;i++){
+        vel.array[i*3+1] -= 8.0*dt; // gravity down always for shards (system absorbs)
+        pos.array[i*3+0] += vel.array[i*3+0]*dt;
+        pos.array[i*3+1] += vel.array[i*3+1]*dt;
+        pos.array[i*3+2] += vel.array[i*3+2]*dt;
+
+        // pull gently toward "architecture core"
+        pos.array[i*3+0] += (-pos.array[i*3+0]) * 0.02*dt;
+        pos.array[i*3+2] += (-pos.array[i*3+2]) * 0.02*dt;
+      }
+      pos.needsUpdate = true;
+      shards.material.opacity = Math.max(0, 0.9 - life*0.35);
+
+      if(life > 3.0){
+        scene.remove(shards);
+        shards.geometry.dispose();
+        shards.material.dispose();
+        shards = null;
+      }
+    }
+
+    // ---------- Input: Touch joystick ----------
+    const stick = document.getElementById('stick');
+    const nub = document.getElementById('nub');
+    const joy = { active:false, x:0, y:0, id:null, cx:0, cy:0 };
+
+    function setNub(nx, ny){
+      const max = 46;
+      const dx = clamp(nx, -max, max);
+      const dy = clamp(ny, -max, max);
+      nub.style.transform = `translate(${dx}px, ${dy}px)`;
+      joy.x = dx/max;
+      joy.y = dy/max;
+    }
+
+    stick.addEventListener('pointerdown', (e)=>{
+      joy.active = true; joy.id = e.pointerId;
+      const r = stick.getBoundingClientRect();
+      joy.cx = r.left + r.width/2;
+      joy.cy = r.top + r.height/2;
+      setNub(e.clientX - joy.cx, e.clientY - joy.cy);
+      stick.setPointerCapture(e.pointerId);
+    });
+
+    stick.addEventListener('pointermove', (e)=>{
+      if(!joy.active || e.pointerId !== joy.id) return;
+      setNub(e.clientX - joy.cx, e.clientY - joy.cy);
+    });
+
+    function joyUp(){
+      joy.active = false; joy.id = null;
+      nub.style.transform = `translate(0px, 0px)`;
+      joy.x = 0; joy.y = 0;
+    }
+    stick.addEventListener('pointerup', joyUp);
+    stick.addEventListener('pointercancel', joyUp);
+
+    // Buttons
+    const jumpBtn = document.getElementById('jumpBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const flipBtn = document.getElementById('flipBtn');
+    const overlay = document.getElementById('overlay');
+    const respawnBtn = document.getElementById('respawnBtn');
+
+    let jumpQueued = false;
+    jumpBtn.addEventListener('pointerdown', ()=>{ jumpQueued = true; });
+
+    function resetPlayer(){
+      player.alive = true;
+      player.mesh.visible = true;
+      player.mesh.position.set(0, 2.0, 0);
+      player.vel.set(0,0,0);
+      player.onGround = false;
+      overlay.style.display = 'none';
+      statusEl.textContent = 'ALIVE';
+    }
+    resetBtn.addEventListener('pointerdown', resetPlayer);
+    respawnBtn.addEventListener('pointerdown', resetPlayer);
+
+    // ---------- Gravity Flip ----------
+    let gravitySign = -1; // -1 = down, +1 = up (in our world, "up gravity" pulls upward)
+    const FLIP_EVERY = 30;
+    document.getElementById('flipEvery').textContent = String(FLIP_EVERY);
+    let flipTimer = 0;
+
+    function doFlip(){
+      gravitySign *= -1;
+      // tiny impulse to dramatize flip
+      player.vel.y *= -0.35;
+      flipTimer = 0;
+    }
+    flipBtn.addEventListener('pointerdown', doFlip);
+
+    // ---------- Simple collision against platforms (AABB top) ----------
+    function resolvePlatformCollision(){
+      player.onGround = false;
+
+      const p = player.mesh.position;
+      const pr = player.radius;
+
+      for(const m of platforms){
+        const b = new THREE.Box3().setFromObject(m);
+        // Expand horizontally by player radius
+        if(p.x > b.min.x - pr && p.x < b.max.x + pr &&
+           p.z > b.min.z - pr && p.z < b.max.z + pr){
+          // determine "support surface" depending on gravity direction
+          if(gravitySign < 0){
+            // normal gravity: stand on top faces
+            const top = b.max.y;
+            const feetY = p.y - 0.95; // capsule foot approx
+            if(feetY <= top + 0.08 && feetY >= top - 0.55 && player.vel.y <= 0){
+              // snap to top
+              p.y = top + 0.95;
+              player.vel.y = 0;
+              player.onGround = true;
+            }
+          } else {
+            // inverted gravity: stick to underside
+            const bottom = b.min.y;
+            const headY = p.y + 0.95;
+            if(headY >= bottom - 0.08 && headY <= bottom + 0.55 && player.vel.y >= 0){
+              p.y = bottom - 0.95;
+              player.vel.y = 0;
+              player.onGround = true;
+            }
+          }
+        }
+      }
+    }
+
+    // ---------- Portal teleport ----------
+    function portalCheck(dt){
+      portalCooldown = Math.max(0, portalCooldown - dt);
+      if(portalCooldown > 0) return;
+
+      const p = player.mesh.position;
+      const dA = p.distanceTo(portalA.position);
+      const dB = p.distanceTo(portalB.position);
+
+      if(dA < portalRadius){
+        player.mesh.position.copy(portalB.position).add(new THREE.Vector3(0, (gravitySign<0?1.2:-1.2), 0));
+        player.vel.multiplyScalar(0.35);
+        portalCooldown = 1.0;
+      } else if(dB < portalRadius){
+        player.mesh.position.copy(portalA.position).add(new THREE.Vector3(0, (gravitySign<0?1.2:-1.2), 0));
+        player.vel.multiplyScalar(0.35);
+        portalCooldown = 1.0;
+      }
+    }
+
+    // ---------- HUD ----------
+    const gDirEl = document.getElementById('gDir');
+    const hValEl = document.getElementById('hVal');
+    const statusEl = document.getElementById('status');
+
+    // ---------- Update Loop ----------
+    function animate(){
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.033, clock.getDelta());
+
+      // timers
+      flipTimer += dt;
+      if(flipTimer >= FLIP_EVERY) doFlip();
+
+      // update HUD
+      gDirEl.textContent = gravitySign < 0 ? 'DOWN' : 'UP';
+      hValEl.textContent = player.mesh.position.y.toFixed(1);
+
+      // animate portals
+      portalA.rotation.z += dt*1.1;
+      portalB.rotation.z -= dt*1.0;
+
+      // alive logic
+      if(player.alive){
+        // movement relative to camera yaw
+        const camForward = new THREE.Vector3();
+        camera.getWorldDirection(camForward);
+        camForward.y = 0; camForward.normalize();
+        const camRight = new THREE.Vector3().crossVectors(camForward, new THREE.Vector3(0,1,0)).normalize();
+
+        const move = new THREE.Vector3();
+        // joystick y is down positive; invert so up on stick means forward
+        move.addScaledVector(camForward, -joy.y);
+        move.addScaledVector(camRight, joy.x);
+        if(move.lengthSq() > 0.0001) move.normalize();
+
+        const speed = 6.0;
+        player.vel.x = THREE.MathUtils.lerp(player.vel.x, move.x*speed, 0.14);
+        player.vel.z = THREE.MathUtils.lerp(player.vel.z, move.z*speed, 0.14);
+
+        // gravity
+        player.vel.y += 12.5 * gravitySign * dt;
+
+        // jump
+        if(jumpQueued && player.onGround){
+          player.vel.y = (gravitySign < 0 ? 7.2 : -7.2);
+        }
+        jumpQueued = false;
+
+        // integrate
+        player.mesh.position.addScaledVector(player.vel, dt);
+
+        // collisions
+        resolvePlatformCollision();
+
+        // portals
+        portalCheck(dt);
+
+        // camera follow (soft)
+        const target = player.mesh.position.clone();
+        const desiredCam = target.clone().add(new THREE.Vector3(-6, 7, 10));
+        camera.position.lerp(desiredCam, 0.06);
+        camera.lookAt(target.x, target.y + 1.0, target.z);
+
+        // fall into void -> assimilated
+        if(player.mesh.position.y < -18 || player.mesh.position.y > 26){
+          // out of bounds triggers elimination
+          player.alive = false;
+          player.mesh.visible = false;
+          statusEl.textContent = 'ASSIMILATED';
+          overlay.style.display = 'flex';
+          spawnAssimilationShards(player.mesh.position.clone());
+        }
+
+        // "throne" proximity (tiny reward feedback)
+        const distToThrone = player.mesh.position.distanceTo(throne.position);
+        throne.material.emissiveIntensity = distToThrone < 2.0 ? 1.2 : 0.6;
+
+      } else {
+        // still update camera gently
+        camera.position.lerp(new THREE.Vector3(0, 10, 18), 0.01);
+        camera.lookAt(0, 6, 0);
+      }
+
+      updateShards(dt);
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    // Resize
+    addEventListener('resize', ()=>{
+      camera.aspect = innerWidth/innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // Prevent iOS double-tap zoom weirdness on canvas
+    renderer.domElement.style.touchAction = 'none';
+  </script>
+</body>
+</html>
